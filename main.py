@@ -145,9 +145,14 @@ async def master(method: str, path: str, token: str, body: dict | None = None,
 # Session
 # ---------------------------------------------------------------------------
 def make_session(user_id: str) -> str:
+    """Crée une session et supprime toutes les anciennes pour ce user (1 session max par user)."""
     sid = secrets.token_urlsafe(32)
     now = int(time.time())
     with get_db() as db:
+        # Invalider toutes les sessions existantes de cet utilisateur
+        deleted = db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,)).rowcount
+        if deleted:
+            log.debug("make_session: invalidated %d old session(s) for user_id=%s", deleted, user_id)
         db.execute("INSERT INTO sessions VALUES (?,?,?,?)",
                    (sid, user_id, now, now + SESSION_MAX_AGE))
     return sid
