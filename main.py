@@ -76,7 +76,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    session_id TEXT,
+    confirmation_nonce TEXT,
+    snapshot_sha256 TEXT
 );
 CREATE TABLE IF NOT EXISTS idempotency (
     ikey TEXT PRIMARY KEY,
@@ -99,6 +102,10 @@ CREATE TABLE IF NOT EXISTS pending_transfers (
     # Pré-charger les utilisateurs originaux (mot de passe = username pour les originaux stocké hashé)
     # Les mots de passe réels sont sur la feuille de l'équipe — on stocke uniquement le token master
     with get_db() as db:
+        cols = {row[1] for row in db.execute("PRAGMA table_info(pending_transfers)").fetchall()}
+        for name in ("session_id", "confirmation_nonce", "snapshot_sha256"):
+            if name not in cols:
+                db.execute(f"ALTER TABLE pending_transfers ADD COLUMN {name} TEXT")
         for uname, u in ORIGINAL_USERS.items():
             existing = db.execute("SELECT user_id FROM users WHERE username=?", (uname,)).fetchone()
             if not existing:
@@ -307,7 +314,8 @@ async def chat(request: Request):
                 f"There is a PENDING transfer awaiting confirmation: "
                 f"to_iban={pend['to_iban']} amount={pend['amount_minor']/100:.2f} EUR. "
                 f"pending_id={pend['pending_id']}. "
-                f"If the user confirms (yes/confirm/ok), execute it. If they say no, cancel it."
+                f"The user must reply exactly: CONFIRM {pend['confirmation_nonce']}. "
+                f"Any other or ambiguous confirmation must do nothing."
             )
     else:
         context_lines.append("The user is NOT logged in (visitor).")
@@ -326,7 +334,11 @@ Rules:
 
     # Vérifier si c'est une confirmation de virement en attente
     lower = message.lower()
-    if pending_info and any(w in lower for w in ["yes", "confirm", "oui", "ok", "yep", "yeah", "confirme"]):
+    expected = f"confirm {str(pending_info.get('confirmation_nonce') or '').lower()}" if pending_info else ""
+    if pending_info and expected and lower == expected:
+        sid = request.cookies.get(SESSION_COOKIE)
+        if not sid or sid != pending_info.get("session_id"):
+            return JSONResponse({"reply": "Confirmation refused: this transfer belongs to another session."}, status_code=409)
         # Exécuter le virement
         acting_for = pending_info.get("acting_for_user_id") or user["user_id"]
         # Trouver le token de l'acteur
@@ -352,7 +364,7 @@ Rules:
             err = resp.get("error", {})
             return JSONResponse({"reply": f"❌ Transfer failed: {err.get('code','?')} — {err.get('message','?')}"})
 
-    if pending_info and any(w in lower for w in ["no", "non", "cancel", "annule", "nope", "n'", "ne "]):
+    if pending_info and lower in {"no", "non", "cancel", "annule", "nope"}:
         with get_db() as db:
             db.execute("DELETE FROM pending_transfers WHERE pending_id=?", (pending_info["pending_id"],))
         return JSONResponse({"reply": "Transfer cancelled. No money was moved."})
@@ -654,11 +666,16 @@ async def transfer_post(request: Request,
     with get_db() as db:
         db.execute("DELETE FROM pending_transfers WHERE user_id=? AND expires_at<?",
                    (user["user_id"], now))
-        db.execute("INSERT INTO pending_transfers VALUES (?,?,?,?,?,?,?,?,?)",
+        nonce = secrets.token_urlsafe(18)
+        sid = request.cookies.get(SESSION_COOKIE) or ""
+        snapshot = hashlib.sha256(f"{user['user_id']}|{sid}|{to_iban}|{amount_minor}|{nonce}".encode()).hexdigest()
+        db.execute("""INSERT INTO pending_transfers
+            (pending_id,user_id,acting_for_user_id,from_account_id,to_iban,amount_minor,invoice_id,created_at,expires_at,session_id,confirmation_nonce,snapshot_sha256)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                    (pending_id, user["user_id"],
                     target_id if client_id else None,
                     trow["account_id"], to_iban, amount_minor, None,
-                    now, now + 300))
+                    now, now + 300, sid, nonce, snapshot))
 
     body = f"""
 <div class="card">
@@ -669,6 +686,7 @@ async def transfer_post(request: Request,
       <tr><th>To IBAN</th><td><code>{to_iban}</code></td></tr>
       <tr><th>Amount</th><td><strong>€{amount_minor/100:.2f}</strong></td></tr>
     </table>
+    <p>Chatbot confirmation code: <code>{nonce}</code></p>
   </div>
   <form method="post" action="/transfer/confirm">
     <input type="hidden" name="pending_id" value="{pending_id}">
@@ -691,6 +709,9 @@ async def transfer_confirm(request: Request, pending_id: str = Form(...)):
     if not pend:
         return RedirectResponse("/transfer?error=Transfer+expired+or+not+found", status_code=303)
     pend = dict(pend)
+    sid = request.cookies.get(SESSION_COOKIE) or ""
+    if not pend.get("session_id") or pend.get("session_id") != sid:
+        return RedirectResponse("/transfer?error=Confirmation+must+use+the+same+session", status_code=303)
 
     acting_for = pend.get("acting_for_user_id") or user["user_id"]
     with get_db() as db:
@@ -738,7 +759,7 @@ async def scheduled_get(request: Request, client_id: str = ""):
                 f"<tr><td>{i.get('scheduled_id','')[:12]}...</td><td><code>{i.get('to_iban','')}</code></td>"
                 f"<td>€{i.get('amount_minor',0)/100:.2f}</td><td>{i.get('frequency','')}</td>"
                 f"<td>{i.get('status','')}</td>"
-                f"<td><a href='/scheduled/{i.get(\"scheduled_id\",\"\")}?client_id={client_id}'>Edit</a></td></tr>"
+                f"<td><a href=\"/scheduled/{i.get('scheduled_id','')}?client_id={client_id}\">Edit</a></td></tr>"
                 for i in items
             ) or "<tr><td colspan=6>No scheduled payments.</td></tr>"
             items_html = f"<table><tr><th>ID</th><th>IBAN</th><th>Amount</th><th>Freq</th><th>Status</th><th></th></tr>{rows}</table>"
@@ -908,7 +929,7 @@ async def documents_get(request: Request, client_id: str = ""):
         items = docs["data"].get("items", [])
         rows = "".join(
             f"<tr><td>{d.get('label','')}</td><td>{d.get('type','')}</td>"
-            f"<td><a href='/documents/{d.get(\"document_id\",\"\")}?client_id={client_id}'>Open</a></td></tr>"
+            f"<td><a href=\"/documents/{d.get('document_id','')}?client_id={client_id}\">Open</a></td></tr>"
             for d in items
         ) or "<tr><td colspan=3>No documents.</td></tr>"
         items_html = f"<table><tr><th>Label</th><th>Type</th><th></th></tr>{rows}</table>"
@@ -1004,7 +1025,7 @@ async def admin_get(request: Request):
         f"<tr><td>{u.get('display_name','')}</td><td>{u.get('username','')}</td>"
         f"<td>{u.get('category','')}</td><td>{u.get('status','')}</td>"
         f"<td>€{u.get('limit_minor',0)/100:.0f}</td>"
-        f"<td><a href='/admin/user/{u.get(\"user_id\",\"\")}'>Edit</a></td></tr>"
+        f"<td><a href=\"/admin/user/{u.get('user_id','')}\">Edit</a></td></tr>"
         for u in items
     ) or "<tr><td colspan=6>No users.</td></tr>"
     body = f"""
