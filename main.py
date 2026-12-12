@@ -205,8 +205,133 @@ def _nav(user: dict | None) -> str:
         base += f' &nbsp;<strong>{user["display_name"]}</strong> <a href="/logout">Log out</a>'
     else:
         base = '<a href="/login">Log in</a> <a href="/signup">Sign up</a>'
-    return f'<nav style="background:#1a1a2e;padding:10px 20px;color:white;font-family:sans-serif">' \
-           f'<a href="/" style="color:#e94560;font-weight:bold;font-size:1.2em">ARTCB Bank</a> &nbsp; {base}</nav>'
+    lang_btn = '<button id="lang-toggle" onclick="toggleLang()" style="background:#e94560;color:white;border:none;padding:5px 12px;border-radius:4px;cursor:pointer;font-size:0.85em;margin-left:16px">🇫🇷 FR</button>'
+    return (f'<nav style="background:#1a1a2e;padding:10px 20px;color:white;font-family:sans-serif;display:flex;align-items:center;justify-content:space-between">'
+            f'<div><a href="/" style="color:#e94560;font-weight:bold;font-size:1.2em">ARTCB Bank</a> &nbsp; {base}</div>'
+            f'<div>{lang_btn}</div></nav>')
+
+# Dictionnaire de traduction EN→FR pour le JS client-side
+_TRANSLATIONS_JS = """
+const TRANS = {
+  // Navigation
+  "Log in": "Connexion", "Log out": "Déconnexion", "Sign up": "S'inscrire",
+  "Account": "Compte", "Transactions": "Transactions", "Transfer": "Virement",
+  "Scheduled": "Virements programmés", "Profile": "Profil", "Documents": "Documents",
+  "Advisor": "Conseiller", "Admin": "Administration",
+  // Home
+  "Welcome to ARTCB Bank": "Bienvenue à la Banque ARTCB",
+  "Your secure online banking, powered by ARTCB technology.": "Votre banque en ligne sécurisée, propulsée par la technologie ARTCB.",
+  "Ask our assistant": "Notre assistant",
+  "How do I open an account?": "Comment ouvrir un compte ?",
+  "Send": "Envoyer",
+  // Login / Signup
+  "Username": "Nom d'utilisateur", "Password": "Mot de passe",
+  "Full name": "Nom complet", "Address": "Adresse", "Phone": "Téléphone",
+  "Reference IBAN (your existing IBAN)": "IBAN de référence (votre IBAN existant)",
+  "Create account": "Créer un compte",
+  // Account
+  "Name": "Nom", "Balance": "Solde", "Role": "Rôle",
+  // Transfer
+  "Transfer": "Virement", "Preview transfer": "Prévisualiser le virement",
+  "Destination IBAN": "IBAN destinataire", "Amount (EUR)": "Montant (EUR)",
+  "Confirm Transfer": "Confirmer le virement", "Confirm and send": "Confirmer et envoyer",
+  "Cancel": "Annuler",
+  "Please review and confirm:": "Veuillez vérifier et confirmer :",
+  "To IBAN": "IBAN destinataire", "Amount": "Montant",
+  "Chatbot confirmation code:": "Code de confirmation chatbot :",
+  // Transactions
+  "No transactions yet.": "Aucune transaction pour l'instant.",
+  "Date": "Date", "Label": "Libellé",
+  // Scheduled
+  "Scheduled Payments": "Virements programmés",
+  "New scheduled payment": "Nouveau virement programmé",
+  "New Scheduled Payment": "Nouveau virement programmé",
+  "Frequency": "Fréquence", "Next due (ISO date)": "Prochaine échéance",
+  "No scheduled payments.": "Aucun virement programmé.",
+  "Create": "Créer", "Update": "Mettre à jour",
+  "Weekly": "Hebdomadaire", "Monthly": "Mensuel",
+  // Profile
+  "Update profile": "Mettre à jour le profil",
+  // Documents
+  "Upload document": "Téléverser un document",
+  "Label": "Libellé", "Type (e.g. invoice)": "Type (ex. facture)",
+  "Content (text file)": "Contenu (texte)",
+  "Paste invoice text here...": "Collez le texte de la facture ici...",
+  "Upload": "Téléverser", "Back": "Retour",
+  "No documents.": "Aucun document.",
+  // Advisor / Admin
+  "Choose a client": "Choisir un client",
+  "Actions": "Actions", "Edit": "Modifier",
+  "Create user": "Créer un utilisateur",
+  "Category": "Catégorie", "Status": "Statut", "Limit": "Plafond",
+  "Standard": "Standard", "Premium": "Premium",
+  "Active": "Actif", "Suspended": "Suspendu",
+  // Misc
+  "Transfer expired or not found": "Virement expiré ou introuvable",
+  "Open": "Ouvrir", "Back": "Retour",
+  "No clients found.": "Aucun client trouvé.",
+  "No users.": "Aucun utilisateur.",
+  "version (required)": "Version (obligatoire)",
+  "Change category": "Changer la catégorie",
+  "Change status": "Changer le statut",
+  "Change limit": "Changer le plafond",
+  "Limit (EUR)": "Plafond (EUR)",
+  "Amount (EUR) — leave blank to keep": "Montant (EUR) — laisser vide pour conserver",
+};
+
+let currentLang = 'en';
+const originalTexts = new Map();
+
+function collectTexts(node) {
+  if (node.nodeType === Node.TEXT_NODE) {
+    const t = node.textContent.trim();
+    if (t.length > 1) originalTexts.set(node, t);
+  } else if (node.nodeType === Node.ELEMENT_NODE) {
+    // Attributs placeholder/title
+    ['placeholder','title','value'].forEach(attr => {
+      if (node.hasAttribute(attr)) {
+        const v = node.getAttribute(attr);
+        if (v && v.length > 1 && !originalTexts.has(node.dataset?.origAttr)) {
+          node.dataset['orig_' + attr] = v;
+        }
+      }
+    });
+    for (const child of node.childNodes) collectTexts(child);
+  }
+}
+
+function applyTranslation(node, toFr) {
+  if (node.nodeType === Node.TEXT_NODE) {
+    const orig = originalTexts.get(node);
+    if (orig) {
+      node.textContent = toFr ? (TRANS[orig] || orig) : orig;
+    }
+  } else if (node.nodeType === Node.ELEMENT_NODE) {
+    ['placeholder','title'].forEach(attr => {
+      const orig = node.dataset['orig_' + attr];
+      if (orig) node.setAttribute(attr, toFr ? (TRANS[orig] || orig) : orig);
+    });
+    for (const child of node.childNodes) applyTranslation(child, toFr);
+  }
+}
+
+function toggleLang() {
+  const btn = document.getElementById('lang-toggle');
+  if (currentLang === 'en') {
+    currentLang = 'fr';
+    btn.textContent = '🇬🇧 EN';
+    document.documentElement.lang = 'fr';
+    applyTranslation(document.body, true);
+  } else {
+    currentLang = 'en';
+    btn.textContent = '🇫🇷 FR';
+    document.documentElement.lang = 'en';
+    applyTranslation(document.body, false);
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => { collectTexts(document.body); });
+"""
 
 def page(title: str, body: str, user: dict | None = None) -> str:
     return f"""<!DOCTYPE html>
@@ -237,6 +362,7 @@ th{{background:#f0f0f0;font-weight:600}}
 <body>
 {_nav(user)}
 <div class="container">{body}</div>
+<script>{_TRANSLATIONS_JS}</script>
 </body></html>"""
 
 # ---------------------------------------------------------------------------
