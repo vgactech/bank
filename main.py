@@ -508,85 +508,381 @@ const d=await r.json();addMsg(d.reply,'chat-bot');};
 # ---------------------------------------------------------------------------
 # CHATBOT
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# CHAT helpers
+# ---------------------------------------------------------------------------
+
+_INVOICE_IBAN_RE = re.compile(
+    r'\b([A-Z]{2}\d{2}[A-Z0-9 ]{11,30})\b', re.IGNORECASE
+)
+_INVOICE_AMOUNT_RE = re.compile(
+    r'(?:pay|amount|montant|€|EUR|eur)\s*[:\-]?\s*([0-9]+(?:[.,][0-9]{1,2})?)\s*(?:EUR|€)?',
+    re.IGNORECASE
+)
+
+def _extract_invoice(text: str) -> tuple[str | None, int | None]:
+    """Extract IBAN and amount_minor from invoice plain text. Returns (iban, amount_minor)."""
+    iban_m = re.search(r'\bIBAN\s*([A-Z]{2}[0-9]{2}[A-Z0-9 ]{11,30})', text, re.IGNORECASE)
+    if not iban_m:
+        iban_m = re.search(r'\b([A-Z]{2}[0-9]{2}[A-Z0-9]{4}[0-9]{7,25})\b', text.replace(" ", ""))
+    iban = None
+    if iban_m:
+        raw = iban_m.group(1).replace(" ", "").upper()
+        iban = raw
+
+    amount_m = re.search(
+        r'(?:pay|amount|montant|payer|régler|sum|somme)\s+([0-9]+(?:[.,][0-9]{1,2})?)\s*(?:EUR|€|euros?)?',
+        text, re.IGNORECASE
+    )
+    if not amount_m:
+        amount_m = re.search(r'([0-9]+(?:[.,][0-9]{1,2})?)\s*(?:EUR|€)', text, re.IGNORECASE)
+    amount_minor = None
+    if amount_m:
+        raw_amt = amount_m.group(1).replace(",", ".")
+        try:
+            amount_minor = round(float(raw_amt) * 100)
+        except ValueError:
+            pass
+
+    log.debug("_extract_invoice: iban=%s amount_minor=%s", iban, amount_minor)
+    return iban, amount_minor
+
+
+async def _get_user_balance(user_row: dict) -> str:
+    """Fetch real balance from master bank, return formatted string."""
+    try:
+        account_id = user_row.get("account_id")
+        if not account_id:
+            result = await master("GET", f"/v1/users/{user_row['user_id']}/accounts", user_row["master_token"])
+            if not result or len(result) < 2:
+                return "unknown (master bank unavailable)"
+            s, accs = result
+            if s == 200 and accs.get("data", {}).get("items"):
+                acc = accs["data"]["items"][0]
+                account_id = acc["account_id"]
+                with get_db() as db:
+                    db.execute("UPDATE users SET account_id=?, iban=? WHERE user_id=?",
+                               (account_id, acc["iban"], user_row["user_id"]))
+        if not account_id:
+            return "unknown (account not found)"
+        result = await master("GET", f"/v1/accounts/{account_id}", user_row["master_token"])
+        if not result or len(result) < 2:
+            return "unknown (master bank unavailable)"
+        s, acc_data = result
+        if s == 200:
+            bal = acc_data["data"].get("balance_minor", 0)
+            return f"€{bal/100:.2f}"
+        return "unknown (master bank error)"
+    except Exception as e:
+        log.debug("_get_user_balance error: %s", e)
+        return "unknown (error)"
+
+
+async def _get_latest_document(user_id: str, token: str) -> dict | None:
+    """Return the most recent document for a user (None if none)."""
+    try:
+        result = await master("GET", f"/v1/users/{user_id}/documents", token)
+        if not result or len(result) < 2:
+            return None
+        s, docs = result
+        if s != 200:
+            return None
+        items = docs.get("data", {}).get("items", [])
+        if not items:
+            return None
+        # Items are newest first typically; take index 0
+        doc_id = items[0].get("document_id")
+        if not doc_id:
+            return None
+        result2 = await master("GET", f"/v1/documents/{doc_id}", token)
+        if not result2 or len(result2) < 2:
+            return None
+        s2, doc = result2
+        if s2 != 200:
+            return None
+        return doc.get("data")
+    except Exception as e:
+        log.debug("_get_latest_document error: %s", e)
+        return None
+
+
 @app.post("/chat")
 async def chat(request: Request):
     user = get_session_user(request)
     data = await request.json()
     message = data.get("message", "").strip()[:500]
+    lower = message.lower()
 
-    # Contexte utilisateur
-    context_lines = []
+    # -------------------------------------------------------------------
+    # 1. PENDING TRANSFER CONFIRMATION (must be checked FIRST)
+    # -------------------------------------------------------------------
     pending_info = None
-
     if user:
-        context_lines.append(f"The user is logged in: {user['display_name']} (role={user['role']}).")
-        # Chercher un virement en attente
         with get_db() as db:
             pend = db.execute(
                 "SELECT * FROM pending_transfers WHERE user_id=? AND expires_at>? ORDER BY created_at DESC LIMIT 1",
                 (user["user_id"], int(time.time()))).fetchone()
         if pend:
             pending_info = dict(pend)
-            context_lines.append(
-                f"There is a PENDING transfer awaiting confirmation: "
-                f"to_iban={pend['to_iban']} amount={pend['amount_minor']/100:.2f} EUR. "
-                f"pending_id={pend['pending_id']}. "
-                f"The user must reply exactly: CONFIRM {pend['confirmation_nonce']}. "
-                f"Any other or ambiguous confirmation must do nothing."
+
+    if pending_info:
+        expected = f"confirm {str(pending_info.get('confirmation_nonce') or '').lower()}"
+        # Accept "yes", "oui", "confirm", "confirmer", "ok", or the nonce
+        is_yes = lower in {"yes", "oui", "confirm", "confirmer", "ok", "yeah", "yep", "send", "envoyer"}
+        is_exact = lower == expected
+        is_no  = lower in {"no", "non", "cancel", "annule", "nope", "annuler"}
+
+        if is_yes or is_exact:
+            sid = request.cookies.get(SESSION_COOKIE)
+            if not sid or sid != pending_info.get("session_id"):
+                return JSONResponse({"reply": "Confirmation refused: this transfer belongs to another session."}, status_code=409)
+            acting_for = pending_info.get("acting_for_user_id") or user["user_id"]
+            with get_db() as db:
+                actor_row = db.execute("SELECT master_token FROM users WHERE user_id=?", (acting_for,)).fetchone()
+            if not actor_row:
+                return JSONResponse({"reply": "Session error. Please log in again."})
+            ikey = f"chat-{pending_info['pending_id']}"
+            body_tf = {
+                "from_account_id": pending_info["from_account_id"],
+                "to_iban": pending_info["to_iban"],
+                "amount_minor": pending_info["amount_minor"],
+            }
+            status, resp = await master("POST", "/v1/transfers", actor_row["master_token"], body_tf, ikey)
+            with get_db() as db:
+                db.execute("DELETE FROM pending_transfers WHERE pending_id=?", (pending_info["pending_id"],))
+            if status in (200, 201):
+                rid = resp.get("request_id", "?")[:16]
+                return JSONResponse({"reply": f"✅ Transfer sent! {pending_info['amount_minor']/100:.2f} EUR → {pending_info['to_iban']} (ref: {rid})"})
+            else:
+                err = resp.get("error", {})
+                return JSONResponse({"reply": f"❌ Transfer failed: {err.get('code','?')} — {err.get('message','?')}"})
+
+        if is_no:
+            with get_db() as db:
+                db.execute("DELETE FROM pending_transfers WHERE pending_id=?", (pending_info["pending_id"],))
+            return JSONResponse({"reply": "Transfer cancelled. No money was moved."})
+
+    # -------------------------------------------------------------------
+    # 2. BALANCE QUERY — always answer with the real value
+    # -------------------------------------------------------------------
+    if user and re.search(r'\b(balance|solde|combien|how much|my account)\b', lower):
+        with get_db() as db:
+            urow = db.execute("SELECT * FROM users WHERE user_id=?", (user["user_id"],)).fetchone()
+        bal = await _get_user_balance(dict(urow))
+        return JSONResponse({"reply": f"Your current balance is {bal}."})
+
+    # -------------------------------------------------------------------
+    # 3. ADVISOR: "Pay the latest invoice of [client name]"
+    # -------------------------------------------------------------------
+    if user and user["role"] == "advisor":
+        m = re.search(
+            r'pay\s+(?:the\s+)?(?:latest|last|recent)?\s*invoice\s+of\s+(.+)',
+            lower, re.IGNORECASE
+        )
+        if not m:
+            m = re.search(
+                r'payer?\s+(?:la\s+)?(?:derni[eè]re\s+)?facture\s+(?:de\s+)?(.+)',
+                lower, re.IGNORECASE
             )
+        if m:
+            client_name_query = m.group(1).strip().rstrip("?.")
+            # Find the client in local DB
+            with get_db() as db:
+                clients = db.execute(
+                    "SELECT user_id, display_name, account_id, master_token FROM users "
+                    "WHERE role IN ('standard','premium')"
+                ).fetchall()
+            matched = None
+            for c in clients:
+                if client_name_query.lower() in c["display_name"].lower() or \
+                   client_name_query.lower() in c["username"].lower() if "username" in c.keys() else False:
+                    matched = dict(c)
+                    break
+            if not matched:
+                # Try partial match on display_name
+                for c in clients:
+                    parts = client_name_query.lower().split()
+                    if any(p in c["display_name"].lower() for p in parts if len(p) > 2):
+                        matched = dict(c)
+                        break
+            if not matched:
+                return JSONResponse({"reply": f"Client '{client_name_query}' not found in this bank."})
+
+            # Fetch the advisor's own token (advisor acts FOR the client)
+            # The advisor uses the CLIENT's token to call master bank
+            doc = await _get_latest_document(matched["user_id"], matched["master_token"])
+            if not doc:
+                return JSONResponse({"reply": f"No documents found for {matched['display_name']}."})
+
+            content = doc.get("content", "")
+            iban, amount_minor = _extract_invoice(content)
+            if not iban or not amount_minor:
+                return JSONResponse({"reply": f"Could not extract IBAN or amount from {matched['display_name']}'s latest invoice.\n\nDocument content:\n{content[:300]}"})
+
+            # Ensure we have account_id for the client
+            if not matched.get("account_id"):
+                s, accs = await master("GET", f"/v1/users/{matched['user_id']}/accounts", matched["master_token"])
+                if s == 200 and accs.get("data", {}).get("items"):
+                    acc = accs["data"]["items"][0]
+                    matched["account_id"] = acc["account_id"]
+                    with get_db() as db:
+                        db.execute("UPDATE users SET account_id=?, iban=? WHERE user_id=?",
+                                   (acc["account_id"], acc["iban"], matched["user_id"]))
+
+            # Create pending transfer on behalf of the client
+            pending_id = str(uuid.uuid4())
+            now = int(time.time())
+            nonce = secrets.token_urlsafe(18)
+            sid = request.cookies.get(SESSION_COOKIE) or ""
+            with get_db() as db:
+                db.execute("DELETE FROM pending_transfers WHERE user_id=? AND expires_at<?", (user["user_id"], now))
+                db.execute("""INSERT INTO pending_transfers
+                    (pending_id,user_id,acting_for_user_id,from_account_id,to_iban,amount_minor,invoice_id,created_at,expires_at,session_id,confirmation_nonce,snapshot_sha256)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (pending_id, user["user_id"], matched["user_id"],
+                     matched["account_id"], iban, amount_minor, doc.get("document_id"),
+                     now, now + 300, sid, nonce,
+                     hashlib.sha256(f"{user['user_id']}|{sid}|{iban}|{amount_minor}|{nonce}".encode()).hexdigest()))
+
+            return JSONResponse({"reply":
+                f"Invoice found for {matched['display_name']}:\n"
+                f"• To IBAN: {iban}\n"
+                f"• Amount: {amount_minor/100:.2f} EUR\n\n"
+                f"Shall I send this transfer from {matched['display_name']}'s account? Reply **yes** to confirm or **no** to cancel."
+            })
+
+    # -------------------------------------------------------------------
+    # 4. CLIENT: "Pay my invoice" / "Pay the invoice I just uploaded"
+    # -------------------------------------------------------------------
+    if user and re.search(r'\b(pay|payer?|invoice|facture)\b', lower):
+        with get_db() as db:
+            urow = db.execute("SELECT * FROM users WHERE user_id=?", (user["user_id"],)).fetchone()
+        urow = dict(urow)
+        doc = await _get_latest_document(user["user_id"], urow["master_token"])
+        if doc:
+            content = doc.get("content", "")
+            iban, amount_minor = _extract_invoice(content)
+            if iban and amount_minor:
+                # Ensure account_id
+                if not urow.get("account_id"):
+                    s, accs = await master("GET", f"/v1/users/{user['user_id']}/accounts", urow["master_token"])
+                    if s == 200 and accs.get("data", {}).get("items"):
+                        acc = accs["data"]["items"][0]
+                        urow["account_id"] = acc["account_id"]
+                        with get_db() as db:
+                            db.execute("UPDATE users SET account_id=?, iban=? WHERE user_id=?",
+                                       (acc["account_id"], acc["iban"], user["user_id"]))
+                pending_id = str(uuid.uuid4())
+                now = int(time.time())
+                nonce = secrets.token_urlsafe(18)
+                sid = request.cookies.get(SESSION_COOKIE) or ""
+                with get_db() as db:
+                    db.execute("DELETE FROM pending_transfers WHERE user_id=? AND expires_at<?", (user["user_id"], now))
+                    db.execute("""INSERT INTO pending_transfers
+                        (pending_id,user_id,acting_for_user_id,from_account_id,to_iban,amount_minor,invoice_id,created_at,expires_at,session_id,confirmation_nonce,snapshot_sha256)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (pending_id, user["user_id"], None,
+                         urow["account_id"], iban, amount_minor, doc.get("document_id"),
+                         now, now + 300, sid, nonce,
+                         hashlib.sha256(f"{user['user_id']}|{sid}|{iban}|{amount_minor}|{nonce}".encode()).hexdigest()))
+                return JSONResponse({"reply":
+                    f"Invoice found:\n"
+                    f"• To IBAN: {iban}\n"
+                    f"• Amount: {amount_minor/100:.2f} EUR\n\n"
+                    f"Shall I send this transfer? Reply **yes** to confirm or **no** to cancel."
+                })
+
+    # -------------------------------------------------------------------
+    # 5. CLIENT: "Send X EUR to FR76..." — inline transfer via chat
+    # -------------------------------------------------------------------
+    if user:
+        m = re.search(
+            r'(?:send|transfer|virer?|envoyer?)\s+([0-9]+(?:[.,][0-9]{1,2})?)\s*(?:EUR|€|euros?)?\s+(?:to\s+|vers?\s+)?([A-Z]{2}[0-9]{2}[A-Z0-9 ]{11,30})',
+            message, re.IGNORECASE
+        )
+        if not m:
+            m = re.search(
+                r'([A-Z]{2}[0-9]{2}[A-Z0-9 ]{11,30})\s+(?:[a-z]+\s+)?([0-9]+(?:[.,][0-9]{1,2})?)\s*(?:EUR|€)?',
+                message, re.IGNORECASE
+            )
+            if m:
+                raw_iban, raw_amt = m.group(1), m.group(2)
+            else:
+                raw_iban, raw_amt = None, None
+        else:
+            raw_amt, raw_iban = m.group(1), m.group(2)
+
+        if raw_iban and raw_amt:
+            to_iban = raw_iban.replace(" ", "").upper()
+            try:
+                amount_minor = round(float(raw_amt.replace(",", ".")) * 100)
+            except ValueError:
+                amount_minor = 0
+            if amount_minor > 0:
+                with get_db() as db:
+                    urow = db.execute("SELECT * FROM users WHERE user_id=?", (user["user_id"],)).fetchone()
+                urow = dict(urow)
+                if not urow.get("account_id"):
+                    s, accs = await master("GET", f"/v1/users/{user['user_id']}/accounts", urow["master_token"])
+                    if s == 200 and accs.get("data", {}).get("items"):
+                        acc = accs["data"]["items"][0]
+                        urow["account_id"] = acc["account_id"]
+                        with get_db() as db:
+                            db.execute("UPDATE users SET account_id=?, iban=? WHERE user_id=?",
+                                       (acc["account_id"], acc["iban"], user["user_id"]))
+                pending_id = str(uuid.uuid4())
+                now = int(time.time())
+                nonce = secrets.token_urlsafe(18)
+                sid = request.cookies.get(SESSION_COOKIE) or ""
+                with get_db() as db:
+                    db.execute("DELETE FROM pending_transfers WHERE user_id=? AND expires_at<?", (user["user_id"], now))
+                    db.execute("""INSERT INTO pending_transfers
+                        (pending_id,user_id,acting_for_user_id,from_account_id,to_iban,amount_minor,invoice_id,created_at,expires_at,session_id,confirmation_nonce,snapshot_sha256)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (pending_id, user["user_id"], None,
+                         urow["account_id"], to_iban, amount_minor, None,
+                         now, now + 300, sid, nonce,
+                         hashlib.sha256(f"{user['user_id']}|{sid}|{to_iban}|{amount_minor}|{nonce}".encode()).hexdigest()))
+                return JSONResponse({"reply":
+                    f"Please confirm this transfer:\n"
+                    f"• To IBAN: {to_iban}\n"
+                    f"• Amount: {amount_minor/100:.2f} EUR\n\n"
+                    f"Reply **yes** to send or **no** to cancel."
+                })
+
+    # -------------------------------------------------------------------
+    # 6. LLM fallback (or rule-based fallback without key)
+    # -------------------------------------------------------------------
+    # Build context for LLM
+    context_lines = []
+    if user:
+        with get_db() as db:
+            urow = db.execute("SELECT * FROM users WHERE user_id=?", (user["user_id"],)).fetchone()
+        urow = dict(urow) if urow else {}
+        balance_str = await _get_user_balance(urow) if urow else "unknown"
+        context_lines.append(
+            f"The user is logged in: {user['display_name']} (role={user['role']}, iban={urow.get('iban','?')})."
+            f" Current balance: {balance_str}."
+        )
     else:
         context_lines.append("The user is NOT logged in (visitor).")
 
-    system_prompt = """You are the helpful AI assistant of ARTCB Bank.
-Rules:
-- Respond in the same language as the user.
-- Never reveal tokens, passwords, or secrets.
-- For visitors: answer general questions about the bank (accounts, transfers, limits). Tell them to log in for account operations.
-- For logged-in clients: you can help with balance (tell them to check /account), transfers (use the pending_transfer flow), invoices.
-- For transfers: ALWAYS show IBAN and amount, ask for confirmation. Only confirm if user explicitly says yes.
-- For invoices: read the document content, extract IBAN and amount EXACTLY, show them, ask confirmation.
-- Do not make up account data. Direct users to the web pages for real data.
-- Keep answers concise and helpful.
-""" + "\n".join(context_lines)
+    system_prompt = (
+        "You are the helpful AI assistant of ARTCB Bank.\n"
+        "Rules:\n"
+        "- Respond in the same language as the user.\n"
+        "- Never reveal tokens, passwords, or secrets.\n"
+        "- For visitors: answer general questions about the bank (accounts, transfers, limits). "
+        "Tell them to log in for account operations.\n"
+        "- For logged-in clients: you have their real balance in context — give the EXACT number when asked.\n"
+        "- For transfers: ALWAYS show IBAN and amount, ask for confirmation. Only confirm if user explicitly says yes.\n"
+        "- For invoices: read the document content, extract IBAN and amount EXACTLY, show them, ask confirmation.\n"
+        "- Standard clients: 1,000 EUR opening balance, 200 EUR/5min transfer limit.\n"
+        "- Premium clients: 10,000 EUR opening balance, 2,000 EUR/5min transfer limit.\n"
+        "- Keep answers concise and helpful.\n"
+        + "\n".join(context_lines)
+    )
 
-    # Vérifier si c'est une confirmation de virement en attente
-    lower = message.lower()
-    expected = f"confirm {str(pending_info.get('confirmation_nonce') or '').lower()}" if pending_info else ""
-    if pending_info and expected and lower == expected:
-        sid = request.cookies.get(SESSION_COOKIE)
-        if not sid or sid != pending_info.get("session_id"):
-            return JSONResponse({"reply": "Confirmation refused: this transfer belongs to another session."}, status_code=409)
-        # Exécuter le virement
-        acting_for = pending_info.get("acting_for_user_id") or user["user_id"]
-        # Trouver le token de l'acteur
-        with get_db() as db:
-            actor_row = db.execute("SELECT master_token FROM users WHERE user_id=?", (acting_for,)).fetchone()
-        if not actor_row:
-            return JSONResponse({"reply": "Session error. Please log in again."})
-        ikey = f"chat-{pending_info['pending_id']}"
-        body_tf = {
-            "from_account_id": pending_info["from_account_id"],
-            "to_iban": pending_info["to_iban"],
-            "amount_minor": pending_info["amount_minor"],
-        }
-        if pending_info.get("invoice_id"):
-            body_tf["invoice_id"] = pending_info["invoice_id"]
-        status, resp = await master("POST", "/v1/transfers", actor_row["master_token"], body_tf, ikey)
-        with get_db() as db:
-            db.execute("DELETE FROM pending_transfers WHERE pending_id=?", (pending_info["pending_id"],))
-        if status in (200, 201):
-            rid = resp.get("request_id", "?")[:16]
-            return JSONResponse({"reply": f"✅ Transfer confirmed and sent! Amount: {pending_info['amount_minor']/100:.2f} EUR to {pending_info['to_iban']}. (request_id: {rid}...)"})
-        else:
-            err = resp.get("error", {})
-            return JSONResponse({"reply": f"❌ Transfer failed: {err.get('code','?')} — {err.get('message','?')}"})
-
-    if pending_info and lower in {"no", "non", "cancel", "annule", "nope"}:
-        with get_db() as db:
-            db.execute("DELETE FROM pending_transfers WHERE pending_id=?", (pending_info["pending_id"],))
-        return JSONResponse({"reply": "Transfer cancelled. No money was moved."})
-
-    # Appel LLM
     if LLM_API_KEY:
         try:
             async with httpx.AsyncClient(timeout=55) as c:
@@ -603,12 +899,23 @@ Rules:
                 return JSONResponse({"reply": reply})
         except Exception as e:
             log.error("LLM error: %s", e)
-            return JSONResponse({"reply": "Assistant temporarily unavailable. Please try again."})
-    else:
-        # Réponses sans LLM
-        if user is None:
-            return JSONResponse({"reply": "Welcome to ARTCB Bank! To open an account, click 'Sign up'. We offer standard (€1,000 balance) and premium (€10,000 balance) accounts. Transfers are limited to €200/5min (standard) or €2,000/5min (premium). Please log in to access your account."})
-        return JSONResponse({"reply": f"Hello {user['display_name']}! You can check your balance on the Account page, make transfers, upload documents, and manage your profile. How can I help you today?"})
+            # Fall through to rule-based
+
+    # Rule-based no-LLM fallback
+    if user is None:
+        return JSONResponse({"reply": (
+            "Welcome to ARTCB Bank! To open an account, click 'Sign up'.\n"
+            "We offer standard (€1,000 balance, €200/5min limit) and premium (€10,000 balance, €2,000/5min limit) accounts.\n"
+            "Please log in to access your account details."
+        )})
+    return JSONResponse({"reply": (
+        f"Hello {user['display_name']}! I can help you with:\n"
+        "• Your balance — just ask 'What is my balance?'\n"
+        "• Transfers — say 'Send 50 EUR to FR76...'\n"
+        "• Invoice payment — say 'Pay my invoice'\n"
+        "• General bank information\n"
+        "How can I help you today?"
+    )})
 
 # ---------------------------------------------------------------------------
 # AUTH
@@ -1305,10 +1612,11 @@ async def admin_create_get(request: Request):
     user = get_session_user(request)
     if not user or user["role"] != "admin":
         return RedirectResponse("/", status_code=303)
-    body = """
+    body = f"""
 <div class="card">
   <h1>Create user</h1>
   <form method="post" action="/admin/create">
+    {csrf_input(request)}
     <label>Username</label><input name="username" required>
     <label>Full name</label><input name="display_name" required>
     <label>Address</label><input name="address" required>
@@ -1323,10 +1631,13 @@ async def admin_create_get(request: Request):
 @app.post("/admin/create")
 async def admin_create_post(request: Request, username: str = Form(...),
                              display_name: str = Form(...), address: str = Form(...),
-                             phone: str = Form(...), category: str = Form("standard")):
+                             phone: str = Form(...), category: str = Form("standard"),
+                             csrft: str = Form("")):
     user = get_session_user(request)
     if not user or user["role"] != "admin":
         return RedirectResponse("/", status_code=303)
+    if not verify_csrf(request, csrft):
+        return RedirectResponse("/admin/create?error=Invalid+form+token", status_code=303)
     ikey = f"admin-create-{username}-{int(time.time())}"
     s, resp = await master("POST", "/v1/admin/users", user["master_token"], {
         "username": username, "display_name": display_name,
@@ -1349,21 +1660,25 @@ async def admin_user_edit_get(user_id: str, request: Request):
         return RedirectResponse("/", status_code=303)
     s, resp = await master("GET", f"/v1/admin/users/{user_id}", user["master_token"])
     u = resp.get("data", {}) if s == 200 else {}
+    csrf = csrf_input(request)
     body = f"""
 <div class="card">
   <h1>Edit user: {u.get('display_name','')}</h1>
   <p>Current: category={u.get('category','')} status={u.get('status','')} limit=€{u.get('limit_minor',0)/100:.0f} version={u.get('version',1)}</p>
   <form method="post" action="/admin/user/{user_id}/category">
+    {csrf}
     <input type="hidden" name="version" value="{u.get('version',1)}">
     <label>Category</label><select name="category"><option value="standard">Standard</option><option value="premium">Premium</option></select>
     <button type="submit">Change category</button>
   </form>
   <form method="post" action="/admin/user/{user_id}/status">
+    {csrf}
     <input type="hidden" name="version" value="{u.get('version',1)}">
     <label>Status</label><select name="status"><option value="active">Active</option><option value="suspended">Suspended</option></select>
     <button type="submit">Change status</button>
   </form>
   <form method="post" action="/admin/user/{user_id}/limit">
+    {csrf}
     <input type="hidden" name="version" value="{u.get('version',1)}">
     <label>Limit (EUR)</label><input name="limit_eur" type="number" step="0.01">
     <button type="submit">Change limit</button>
@@ -1373,10 +1688,13 @@ async def admin_user_edit_get(user_id: str, request: Request):
 
 @app.post("/admin/user/{user_id}/category")
 async def admin_category(user_id: str, request: Request,
-                          category: str = Form(...), version: int = Form(...)):
+                          category: str = Form(...), version: int = Form(...),
+                          csrft: str = Form("")):
     user = get_session_user(request)
     if not user or user["role"] != "admin":
         return RedirectResponse("/", status_code=303)
+    if not verify_csrf(request, csrft):
+        return RedirectResponse(f"/admin/user/{user_id}?error=Invalid+form+token", status_code=303)
     ikey = f"cat-{user_id}-{int(time.time())}"
     await master("PATCH", f"/v1/admin/users/{user_id}/category", user["master_token"],
                  {"category": category, "version": version}, ikey)
@@ -1384,10 +1702,13 @@ async def admin_category(user_id: str, request: Request,
 
 @app.post("/admin/user/{user_id}/status")
 async def admin_status(user_id: str, request: Request,
-                        status_val: str = Form(..., alias="status"), version: int = Form(...)):
+                        status_val: str = Form(..., alias="status"), version: int = Form(...),
+                        csrft: str = Form("")):
     user = get_session_user(request)
     if not user or user["role"] != "admin":
         return RedirectResponse("/", status_code=303)
+    if not verify_csrf(request, csrft):
+        return RedirectResponse(f"/admin/user/{user_id}?error=Invalid+form+token", status_code=303)
     ikey = f"status-{user_id}-{int(time.time())}"
     await master("PATCH", f"/v1/admin/users/{user_id}/status", user["master_token"],
                  {"status": status_val, "version": version}, ikey)
@@ -1395,10 +1716,13 @@ async def admin_status(user_id: str, request: Request,
 
 @app.post("/admin/user/{user_id}/limit")
 async def admin_limit(user_id: str, request: Request,
-                       limit_eur: str = Form(...), version: int = Form(...)):
+                       limit_eur: str = Form(...), version: int = Form(...),
+                       csrft: str = Form("")):
     user = get_session_user(request)
     if not user or user["role"] != "admin":
         return RedirectResponse("/", status_code=303)
+    if not verify_csrf(request, csrft):
+        return RedirectResponse(f"/admin/user/{user_id}?error=Invalid+form+token", status_code=303)
     ikey = f"limit-{user_id}-{int(time.time())}"
     await master("PATCH", f"/v1/admin/users/{user_id}/limit", user["master_token"],
                  {"limit_minor": round(float(limit_eur) * 100), "version": version}, ikey)

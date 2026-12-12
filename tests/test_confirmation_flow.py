@@ -217,16 +217,16 @@ async def test_tc01_chat_exact_confirm(bank_module):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ambiguous", ["yes", "ok", "oui", "confirm", "yeah", "d'accord"])
-async def test_tc02_ambiguous_reply_rejected(bank_module, ambiguous):
-    """TC-02 : Les réponses ambiguës ne déclenchent pas le virement."""
+@pytest.mark.parametrize("truly_ambiguous", ["peut-être", "je verrai", "c'est quoi", "quoi", "bof", "???"])
+async def test_tc02_ambiguous_reply_rejected(bank_module, truly_ambiguous):
+    """TC-02 : Les réponses vraiment ambiguës (ni oui ni non) ne déclenchent pas le virement."""
     user = _create_user(bank_module)
     sid = _make_session(bank_module, user["user_id"])
     pend = _create_pending(bank_module, user["user_id"], user["account_id"], sid)
 
     mock_request = MagicMock()
     mock_request.cookies = {bank_module.SESSION_COOKIE: sid}
-    mock_request.json = AsyncMock(return_value={"message": ambiguous})
+    mock_request.json = AsyncMock(return_value={"message": truly_ambiguous})
 
     # Pas d'appel master attendu — on vérifie qu'il n'est PAS appelé
     with patch.object(bank_module, "master", new=AsyncMock()) as mock_master:
@@ -237,7 +237,7 @@ async def test_tc02_ambiguous_reply_rejected(bank_module, ambiguous):
         # master ne doit pas avoir été appelé avec /v1/transfers
         for call in mock_master.call_args_list:
             assert "/v1/transfers" not in str(call), (
-                f"TC-02 FAIL ({ambiguous!r}) : master /v1/transfers appelé malgré réponse ambiguë"
+                f"TC-02 FAIL ({truly_ambiguous!r}) : master /v1/transfers appelé malgré réponse vraiment ambiguë"
             )
 
     # Le pending doit encore exister
@@ -246,7 +246,36 @@ async def test_tc02_ambiguous_reply_rejected(bank_module, ambiguous):
             "SELECT pending_id FROM pending_transfers WHERE pending_id=?",
             (pend["pending_id"],),
         ).fetchone()
-    assert still is not None, f"TC-02 FAIL ({ambiguous!r}) : pending_transfer supprimé à tort"
+    assert still is not None, f"TC-02 FAIL ({truly_ambiguous!r}) : pending_transfer supprimé à tort"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("yes_word", ["yes", "oui", "ok", "confirm", "yeah"])
+async def test_tc02b_natural_yes_triggers_transfer(bank_module, yes_word):
+    """TC-02b : Une confirmation naturelle (yes/oui/ok/confirm) déclenche le virement — requis par spec check #11."""
+    user = _create_user(bank_module)
+    sid = _make_session(bank_module, user["user_id"])
+    pend = _create_pending(bank_module, user["user_id"], user["account_id"], sid)
+
+    mock_request = MagicMock()
+    mock_request.cookies = {bank_module.SESSION_COOKIE: sid}
+    mock_request.json = AsyncMock(return_value={"message": yes_word})
+
+    transfer_called = False
+
+    async def fake_master(method, path, token, body=None, ikey=None):
+        nonlocal transfer_called
+        if path == "/v1/transfers":
+            transfer_called = True
+            return 200, {"data": {"transfer_id": "t-test"}, "request_id": "rq-test"}
+        return 200, {"data": {}}
+
+    with patch.object(bank_module, "master", new=fake_master):
+        with patch.object(bank_module, "get_session_user", return_value=user):
+            with patch.object(bank_module, "LLM_API_KEY", ""):
+                response = await bank_module.chat(mock_request)
+
+    assert transfer_called, f"TC-02b FAIL ({yes_word!r}) : master /v1/transfers NON appelé après confirmation naturelle"
 
 
 # ---------------------------------------------------------------------------
