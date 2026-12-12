@@ -163,7 +163,8 @@ def get_session_user(request: Request) -> dict | None:
     return None
 
 def set_session_cookie(response: Response, sid: str) -> None:
-    response.set_cookie(SESSION_COOKIE, sid, httponly=True, secure=False,
+    response.set_cookie(SESSION_COOKIE, sid, httponly=True,
+                        secure=os.environ.get("BANK_COOKIE_SECURE", "1").lower() not in {"0", "false", "no"},
                         samesite="lax", max_age=SESSION_MAX_AGE)
 
 def clear_session(request: Request, response: Response) -> None:
@@ -1142,7 +1143,7 @@ async def admin_limit(user_id: str, request: Request,
 # ---------------------------------------------------------------------------
 @app.get("/health")
 async def health():
-    return {"status": "ok", "certified_100": False, "debug": True}
+    return {"status": "ok", "certified_100": False}
 
 if __name__ == "__main__":
     import uvicorn
