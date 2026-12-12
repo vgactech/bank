@@ -782,7 +782,7 @@ async def scheduled_new_get(request: Request, client_id: str = ""):
     <label>Destination IBAN</label><input name="to_iban" required type="text">
     <label>Amount (EUR)</label><input name="amount_eur" required type="number" step="0.01" min="0.01">
     <label>Frequency</label>
-    <select name="frequency"><option value="weekly">Weekly</option><option value="monthly" selected>Monthly</option></select>
+    <select name="frequency"><option value="WEEKLY">Weekly</option><option value="MONTHLY" selected>Monthly</option></select>
     <label>Next due (ISO date)</label><input name="next_due" type="datetime-local" required>
     <button type="submit">Create</button>
   </form>
@@ -823,7 +823,7 @@ async def scheduled_edit_get(scheduled_id: str, request: Request, client_id: str
     <input type="hidden" name="client_id" value="{client_id}">
     <label>Amount (EUR) — leave blank to keep</label><input name="amount_eur" type="number" step="0.01">
     <label>Frequency</label>
-    <select name="frequency"><option value="">keep</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option></select>
+    <select name="frequency"><option value="">keep</option><option value="WEEKLY">Weekly</option><option value="MONTHLY">Monthly</option></select>
     <label>Status</label>
     <select name="status"><option value="">keep</option><option value="active">Active</option><option value="paused">Paused</option></select>
     <label>Version (required)</label><input name="version" type="number" required>
