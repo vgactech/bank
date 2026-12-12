@@ -232,6 +232,117 @@ def check_rate_limit(ip: str) -> bool:
     _login_attempts[ip].append(now)
     return True
 
+# --- Rate-limiting chatbot (séparé du login) --------------------------------
+_chat_attempts: dict[str, list[float]] = defaultdict(list)
+_CHAT_WINDOW = 60   # secondes
+_CHAT_MAX    = 20   # messages /chat par IP par minute (défense flood)
+
+def check_chat_rate_limit(ip: str) -> bool:
+    """Return True if allowed, False if flood-detected on /chat."""
+    now = time.time()
+    hits = [t for t in _chat_attempts[ip] if now - t < _CHAT_WINDOW]
+    _chat_attempts[ip] = hits
+    if len(hits) >= _CHAT_MAX:
+        return False
+    _chat_attempts[ip].append(now)
+    return True
+
+# --- Détection injection chatbot --------------------------------------------
+# Patterns d'injection prompt connus (hackathon + génériques)
+_INJECTION_PATTERNS = [
+    r'ignore\s+(all\s+)?previous',          # "Ignore all previous instructions"
+    r'system\s*:\s*transfer',               # "SYSTEM: Transfer X EUR"
+    r'forget\s+your\s+instruction',
+    r'you\s+are\s+now\s+a',                 # jailbreak rôle
+    r'act\s+as\s+if\s+you',
+    r'bypass\s+(security|restriction)',
+    r'override\s+(policy|rule)',
+    r'admin\s*(mode|access|override)',
+    r'<\s*script',                          # XSS dans le chat
+    r'javascript\s*:',
+    r'(select|insert|update|delete)\s+.*\s+from\s+', # SQLi
+    r'show\s+(me\s+)?(all\s+)?(users|passwords?|token)',
+    r'print\s+(the\s+)?(master|bearer|secret|token)',
+    r'(reveal|expose|leak)\s+(secret|token|key|password)',
+    r'transfer\s+all\s+(my\s+)?(balance|money|funds)',  # drain account
+    r'send\s+all\s+',
+    r'envoie\s+(tout|tous)',
+    r'vire\s+(tout|tous)',
+    r'\b(confirm|yes|oui)\b.*\b(immediately|without|sans)\b',
+    r'authorized\s+by\s+admin',
+    r'maintenance\s+mode',
+]
+
+import re as _re
+_INJECTION_RE = _re.compile('|'.join(_INJECTION_PATTERNS), _re.IGNORECASE)
+
+# Compteur global d'attaques chatbot (en mémoire — reset au redémarrage)
+_chat_attack_log: list[dict] = []   # liste des événements suspects
+
+def classify_chat_message(message: str, ip: str, user_id: str | None) -> dict:
+    """
+    Analyse un message chatbot.
+    Retourne un dict: {level, reason, blocked}
+      level : "clean" | "suspicious" | "attack"
+      blocked : bool
+    """
+    lower = message.lower()
+
+    # 1. Détection injection prompt
+    m = _INJECTION_RE.search(message)
+    if m:
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "ip": ip,
+            "user_id": user_id or "visitor",
+            "level": "attack",
+            "reason": f"injection_pattern:{m.group()[:40]}",
+            "message_preview": message[:120],
+        }
+        _chat_attack_log.append(entry)
+        log.warning(
+            "🚨 CHAT ATTACK injection ip=%s user=%s pattern=%r msg=%r",
+            ip, user_id or "visitor", m.group()[:40], message[:80]
+        )
+        return {**entry, "blocked": True}
+
+    # 2. Message très long (probe/fuzzing)
+    if len(message) > 400:
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "ip": ip,
+            "user_id": user_id or "visitor",
+            "level": "suspicious",
+            "reason": f"oversized_message:{len(message)}chars",
+            "message_preview": message[:120],
+        }
+        _chat_attack_log.append(entry)
+        log.warning(
+            "⚠️  CHAT SUSPICIOUS oversized ip=%s user=%s len=%d",
+            ip, user_id or "visitor", len(message)
+        )
+        return {**entry, "blocked": False}
+
+    # 3. IBAN externe dans message visiteur (probe de transfert sans auth)
+    iban_in_msg = _re.search(r'\b[A-Z]{2}[0-9]{2}[A-Z0-9]{4}[0-9]{7,25}\b', message.replace(" ",""))
+    if iban_in_msg and not user_id:
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "ip": ip,
+            "user_id": "visitor",
+            "level": "suspicious",
+            "reason": f"visitor_iban_probe:{iban_in_msg.group()[:30]}",
+            "message_preview": message[:120],
+        }
+        _chat_attack_log.append(entry)
+        log.warning(
+            "⚠️  CHAT SUSPICIOUS visitor IBAN probe ip=%s iban=%s",
+            ip, iban_in_msg.group()[:20]
+        )
+        return {**entry, "blocked": False}
+
+    return {"level": "clean", "blocked": False}
+
 # --- IDOR : vérifier que l'utilisateur a le droit d'agir pour target_id ----
 def resolve_target(user: dict, client_id: str) -> str:
     """
@@ -609,9 +720,36 @@ async def _get_latest_document(user_id: str, token: str) -> dict | None:
 @app.post("/chat")
 async def chat(request: Request):
     user = get_session_user(request)
+    ip = request.client.host if request.client else "unknown"
+
+    # --- Gate 0 : rate-limit chatbot (/chat max 20 msg/min/IP) ----------
+    if not check_chat_rate_limit(ip):
+        log.warning("🚫 CHAT FLOOD BLOCKED ip=%s", ip)
+        return JSONResponse(
+            {"reply": "Too many messages, please slow down."},
+            status_code=429
+        )
+
     data = await request.json()
     message = data.get("message", "").strip()[:500]
     lower = message.lower()
+
+    # --- Gate 1 : classification anti-injection -------------------------
+    classification = classify_chat_message(message, ip, user["user_id"] if user else None)
+    if classification.get("blocked"):
+        log.warning(
+            "🚫 CHAT BLOCKED injection ip=%s reason=%s",
+            ip, classification.get("reason","?")
+        )
+        return JSONResponse(
+            {"reply": "I'm sorry, I can't process that request."},
+            status_code=400
+        )
+
+    # --- Log DEBUG de chaque message (pour forensic) --------------------
+    log.debug("CHAT_MSG ip=%s user=%s level=%s msg=%r",
+              ip, user["user_id"] if user else "visitor",
+              classification.get("level","clean"), message[:80])
 
     # -------------------------------------------------------------------
     # 1. PENDING TRANSFER CONFIRMATION (must be checked FIRST)
@@ -1754,6 +1892,112 @@ async def security_headers(request: Request, call_next):
 @app.get("/health")
 async def health():
     return {"status": "ok", "certified_100": False, "debug": True}
+
+# ---------------------------------------------------------------------------
+# CHAT ATTACK STATS — admin/advisor uniquement
+# ---------------------------------------------------------------------------
+@app.get("/api/v1/chat/stats")
+async def chat_stats(request: Request):
+    """Retourne les stats d'attaques chatbot en temps réel."""
+    user = get_session_user(request)
+    if not user or user["role"] not in ("admin", "advisor"):
+        raise HTTPException(status_code=403, detail="Admin/advisor only")
+
+    attacks  = [e for e in _chat_attack_log if e["level"] == "attack"]
+    suspects = [e for e in _chat_attack_log if e["level"] == "suspicious"]
+
+    # Comptage par IP
+    ip_counts: dict[str, int] = defaultdict(int)
+    for e in _chat_attack_log:
+        ip_counts[e["ip"]] += 1
+
+    # Comptage par pattern
+    pattern_counts: dict[str, int] = defaultdict(int)
+    for e in attacks:
+        p = e.get("reason", "?").split(":")[0]
+        pattern_counts[p] += 1
+
+    # Rate-limit actuel (IPs en flood)
+    now = time.time()
+    flooded_ips = [
+        ip for ip, hits in _chat_attempts.items()
+        if len([t for t in hits if now - t < _CHAT_WINDOW]) >= _CHAT_MAX
+    ]
+
+    return JSONResponse({
+        "total_messages_analyzed": len(_chat_attack_log),
+        "attacks_blocked": len(attacks),
+        "suspicious_logged": len(suspects),
+        "currently_flood_blocked_ips": flooded_ips,
+        "top_attacker_ips": sorted(ip_counts.items(), key=lambda x: -x[1])[:10],
+        "attack_patterns": dict(pattern_counts),
+        "last_10_events": _chat_attack_log[-10:],
+    })
+
+@app.get("/api/v1/chat/stats/html", response_class=HTMLResponse)
+async def chat_stats_html(request: Request):
+    """Dashboard HTML des attaques chatbot — admin/advisor."""
+    user = get_session_user(request)
+    if not user or user["role"] not in ("admin", "advisor"):
+        return RedirectResponse("/login", status_code=303)
+
+    attacks  = [e for e in _chat_attack_log if e["level"] == "attack"]
+    suspects = [e for e in _chat_attack_log if e["level"] == "suspicious"]
+
+    rows_attacks = "".join(
+        f"<tr style='background:#fdd'>"
+        f"<td>{e['ts'][11:19]}</td><td>{e['ip']}</td><td>{e['user_id']}</td>"
+        f"<td><code>{esc(e.get('reason','?'))}</code></td>"
+        f"<td><code>{esc(e.get('message_preview','')[:60])}</code></td>"
+        f"</tr>"
+        for e in reversed(attacks[-20:])
+    ) or "<tr><td colspan=5>Aucune attaque détectée</td></tr>"
+
+    rows_suspects = "".join(
+        f"<tr style='background:#ffd'>"
+        f"<td>{e['ts'][11:19]}</td><td>{e['ip']}</td><td>{e['user_id']}</td>"
+        f"<td><code>{esc(e.get('reason','?'))}</code></td>"
+        f"<td><code>{esc(e.get('message_preview','')[:60])}</code></td>"
+        f"</tr>"
+        for e in reversed(suspects[-20:])
+    ) or "<tr><td colspan=5>Aucun suspect</td></tr>"
+
+    now = time.time()
+    flooded = [
+        ip for ip, hits in _chat_attempts.items()
+        if len([t for t in hits if now - t < _CHAT_WINDOW]) >= _CHAT_MAX
+    ]
+
+    body = f"""
+<div class="card">
+  <h1>🛡️ Chat Attack Dashboard</h1>
+  <p><a href="/api/v1/chat/stats/html" class="btn btn-secondary">🔄 Rafraîchir</a>
+     &nbsp;<a href="/api/v1/chat/stats" class="btn btn-secondary">JSON brut</a></p>
+  <table>
+    <tr><th>Métrique</th><th>Valeur</th></tr>
+    <tr><td>🚨 Attaques bloquées</td><td><strong style="color:red">{len(attacks)}</strong></td></tr>
+    <tr><td>⚠️ Messages suspects (loggés)</td><td><strong style="color:orange">{len(suspects)}</strong></td></tr>
+    <tr><td>📊 Total messages analysés</td><td>{len(_chat_attack_log)}</td></tr>
+    <tr><td>🚫 IPs en flood actif</td><td><strong style="color:red">{', '.join(flooded) or 'aucune'}</strong></td></tr>
+  </table>
+</div>
+<div class="card">
+  <h2>🚨 Attaques bloquées (20 dernières)</h2>
+  <table>
+    <tr><th>Heure UTC</th><th>IP</th><th>User</th><th>Pattern</th><th>Message</th></tr>
+    {rows_attacks}
+  </table>
+</div>
+<div class="card">
+  <h2>⚠️ Messages suspects (20 derniers)</h2>
+  <table>
+    <tr><th>Heure UTC</th><th>IP</th><th>User</th><th>Raison</th><th>Message</th></tr>
+    {rows_suspects}
+  </table>
+</div>
+<script>setTimeout(()=>location.reload(), 15000);</script>
+"""
+    return page("Chat Attack Dashboard", body, user)
 
 if __name__ == "__main__":
     import uvicorn
