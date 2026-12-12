@@ -76,10 +76,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    session_id TEXT,
-    confirmation_nonce TEXT,
-    snapshot_sha256 TEXT
+    expires_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS idempotency (
     ikey TEXT PRIMARY KEY,
