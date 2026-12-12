@@ -49,9 +49,50 @@ SESSION_COOKIE = "bank_session"
 SESSION_MAX_AGE = 3600 * 8
 
 DB_PATH = Path(os.environ.get("BANK_DB_PATH", "/tmp/bank.db"))
-LLM_API_KEY = os.environ.get("BOB_API_KEY") or os.environ.get("OPENROUTER_API_KEY") or ""
-LLM_BASE_URL = "https://openrouter.ai/api/v1"
-LLM_MODEL = "openai/gpt-4o-mini"
+
+# ---------------------------------------------------------------------------
+# Multi-LLM cascade : Bob IBM → OpenAI → Groq → rule-based fallback
+# Chaque provider est testé dans l'ordre ; on passe au suivant en cas d'erreur.
+# ---------------------------------------------------------------------------
+_LLM_PROVIDERS = [
+    {
+        "name": "bob_ibm",
+        "base_url": os.environ.get("BOB_API_BASE", "https://api.us-east.bob.ibm.com") + "/v1/chat/completions",
+        "api_key": os.environ.get("BOB_API_KEY", ""),
+        "model": "ibm/granite-3-8b-instruct",
+        "header_key": "Authorization",
+        "header_prefix": "Bearer ",
+    },
+    {
+        "name": "openai",
+        "base_url": "https://api.openai.com/v1/chat/completions",
+        "api_key": os.environ.get("OPENAI_API_KEY", ""),
+        "model": "gpt-4o-mini",
+        "header_key": "Authorization",
+        "header_prefix": "Bearer ",
+    },
+    {
+        "name": "groq",
+        "base_url": "https://api.groq.com/openai/v1/chat/completions",
+        "api_key": os.environ.get("GROQ_API_KEY", os.environ.get("GRADIUM_API_KEY", "")),
+        "model": "llama-3.1-8b-instant",
+        "header_key": "Authorization",
+        "header_prefix": "Bearer ",
+    },
+    {
+        "name": "anthropic",
+        "base_url": "https://api.anthropic.com/v1/messages",
+        "api_key": os.environ.get("ANTHROPIC_API_KEY", os.environ.get("MANUS_API_KEY", "")),
+        "model": "claude-3-haiku-20240307",
+        "header_key": "x-api-key",
+        "header_prefix": "",
+        "anthropic": True,   # format différent
+    },
+]
+# Rétro-compat : LLM_API_KEY pointe vers le premier provider actif (pour les logs)
+LLM_API_KEY = next((p["api_key"] for p in _LLM_PROVIDERS if p["api_key"]), "")
+LLM_BASE_URL = "https://openrouter.ai/api/v1"   # conservé pour compatibilité log
+LLM_MODEL    = "cascade"
 
 # ---------------------------------------------------------------------------
 # DB
@@ -1021,37 +1062,78 @@ async def chat(request: Request):
         + "\n".join(context_lines)
     )
 
-    if LLM_API_KEY:
-        try:
-            async with httpx.AsyncClient(timeout=55) as c:
-                r = await c.post(
-                    f"{LLM_BASE_URL}/chat/completions",
-                    headers={"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"},
-                    json={"model": LLM_MODEL, "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": message}
-                    ], "max_tokens": 400}
-                )
-                resp = r.json()
-                reply = resp["choices"][0]["message"]["content"]
-                return JSONResponse({"reply": reply})
-        except Exception as e:
-            log.error("LLM error: %s", e)
-            # Fall through to rule-based
+    # --- Cascade multi-LLM : Bob IBM → OpenAI → Groq → Anthropic → fallback ---
+    messages_payload = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user",   "content": message},
+    ]
 
-    # Rule-based no-LLM fallback
+    async with httpx.AsyncClient(timeout=20) as c:
+        for provider in _LLM_PROVIDERS:
+            key = provider["api_key"]
+            if not key:
+                log.debug("LLM cascade: skip %s (no key)", provider["name"])
+                continue
+            try:
+                if provider.get("anthropic"):
+                    # Format Anthropic /v1/messages (différent d'OpenAI)
+                    r = await c.post(
+                        provider["base_url"],
+                        headers={
+                            "x-api-key": key,
+                            "anthropic-version": "2023-06-01",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "model": provider["model"],
+                            "max_tokens": 400,
+                            "system": system_prompt,
+                            "messages": [{"role": "user", "content": message}],
+                        },
+                    )
+                    if r.status_code == 200:
+                        reply = r.json()["content"][0]["text"]
+                        log.debug("LLM cascade: %s OK", provider["name"])
+                        return JSONResponse({"reply": reply})
+                    log.warning("LLM cascade: %s HTTP %d", provider["name"], r.status_code)
+                else:
+                    # Format OpenAI-compatible
+                    r = await c.post(
+                        provider["base_url"],
+                        headers={
+                            provider["header_key"]: f"{provider['header_prefix']}{key}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "model": provider["model"],
+                            "messages": messages_payload,
+                            "max_tokens": 400,
+                        },
+                    )
+                    if r.status_code == 200:
+                        reply = r.json()["choices"][0]["message"]["content"]
+                        log.debug("LLM cascade: %s OK model=%s", provider["name"], provider["model"])
+                        return JSONResponse({"reply": reply})
+                    log.warning("LLM cascade: %s HTTP %d — %s",
+                                provider["name"], r.status_code, r.text[:80])
+            except Exception as e:
+                log.error("LLM cascade: %s exception: %s", provider["name"], e)
+
+    # Rule-based fallback (aucun LLM disponible)
+    log.debug("LLM cascade: tous les providers ont échoué — fallback rule-based")
     if user is None:
         return JSONResponse({"reply": (
-            "Welcome to ARTCB Bank! To open an account, click 'Sign up'.\n"
-            "We offer standard (€1,000 balance, €200/5min limit) and premium (€10,000 balance, €2,000/5min limit) accounts.\n"
-            "Please log in to access your account details."
+            "Welcome to ARTCB Bank!\n"
+            "• Standard accounts: €1,000 opening balance, €200/5min transfer limit\n"
+            "• Premium accounts: €10,000 opening balance, €2,000/5min transfer limit\n"
+            "To open an account click 'Sign up'. To access your balance, please log in."
         )})
     return JSONResponse({"reply": (
-        f"Hello {user['display_name']}! I can help you with:\n"
-        "• Your balance — just ask 'What is my balance?'\n"
-        "• Transfers — say 'Send 50 EUR to FR76...'\n"
-        "• Invoice payment — say 'Pay my invoice'\n"
-        "• General bank information\n"
+        f"Hello {user['display_name']}! Here's what I can do for you:\n"
+        "• **Balance** — ask 'What is my balance?'\n"
+        "• **Transfer** — say 'Send 50 EUR to FR76...'\n"
+        "• **Invoice** — say 'Pay my invoice'\n"
+        f"• Your account IBAN: {user.get('iban','(not loaded yet)')}\n"
         "How can I help you today?"
     )})
 
