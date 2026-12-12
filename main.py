@@ -2,18 +2,22 @@
 ARTCB Bank — Hackathon Paris AI 12 décembre 2026
 FastAPI + SQLite — sessions serveur — toutes fonctionnalités spec
 CERTIFIED_100=false | DEBUG actif
+Security patch: anti-SSRF, anti-IDOR, anti-XSS, rate-limit, CSRF, secure cookie
 """
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import textwrap
 import time
 import uuid
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -163,8 +167,8 @@ def get_session_user(request: Request) -> dict | None:
     return None
 
 def set_session_cookie(response: Response, sid: str) -> None:
-    response.set_cookie(SESSION_COOKIE, sid, httponly=True, secure=False,
-                        samesite="lax", max_age=SESSION_MAX_AGE)
+    response.set_cookie(SESSION_COOKIE, sid, httponly=True, secure=True,
+                        samesite="strict", max_age=SESSION_MAX_AGE)
 
 def clear_session(request: Request, response: Response) -> None:
     sid = request.cookies.get(SESSION_COOKIE)
@@ -175,6 +179,91 @@ def clear_session(request: Request, response: Response) -> None:
 
 def hash_pw(pw: str) -> str:
     return hashlib.pbkdf2_hmac("sha256", pw.encode(), b"artcb-bank-salt-2026", 200000).hex()
+
+# ---------------------------------------------------------------------------
+# Security helpers
+# ---------------------------------------------------------------------------
+
+# --- XSS : échapper toute valeur injctée dans le HTML ----------------------
+def esc(value: str) -> str:
+    """Escape a string for safe HTML injection."""
+    return html.escape(str(value), quote=True)
+
+# --- CSRF token -------------------------------------------------------------
+_CSRF_SIGNER = URLSafeTimedSerializer(SECRET_KEY + "-csrf")
+
+def csrf_token(request: Request) -> str:
+    """Generate or reuse a CSRF token bound to the session cookie."""
+    sid = request.cookies.get(SESSION_COOKIE, secrets.token_urlsafe(16))
+    return _CSRF_SIGNER.dumps(sid)
+
+def csrf_input(request: Request) -> str:
+    return f'<input type="hidden" name="csrft" value="{esc(csrf_token(request))}">'
+
+def verify_csrf(request: Request, token: str) -> bool:
+    """Return True if the CSRF token is valid (max 1 h)."""
+    if not token:
+        return False
+    try:
+        sid_in_token = _CSRF_SIGNER.loads(token, max_age=3600)
+        # Token doit appartenir à la même session ou pas de session (visiteur)
+        sid_cookie = request.cookies.get(SESSION_COOKIE, "")
+        return sid_in_token == sid_cookie or sid_cookie == ""
+    except Exception:
+        return False
+
+# --- Rate-limiting login (en mémoire, suffisant pour hackathon) -------------
+_login_attempts: dict[str, list[float]] = defaultdict(list)
+_LOGIN_WINDOW = 60   # secondes
+_LOGIN_MAX    = 10   # tentatives par IP par fenêtre
+
+def check_rate_limit(ip: str) -> bool:
+    """Return True if allowed, False if rate-limited."""
+    now = time.time()
+    attempts = [t for t in _login_attempts[ip] if now - t < _LOGIN_WINDOW]
+    _login_attempts[ip] = attempts
+    if len(attempts) >= _LOGIN_MAX:
+        return False
+    _login_attempts[ip].append(now)
+    return True
+
+# --- IDOR : vérifier que l'utilisateur a le droit d'agir pour target_id ----
+def resolve_target(user: dict, client_id: str) -> str:
+    """
+    Renvoie le target_user_id autorisé.
+    - advisor  : peut voir n'importe quel standard/premium
+    - admin    : peut voir tout le monde
+    - standard/premium : uniquement soi-même (client_id ignoré)
+    """
+    if not client_id:
+        return user["user_id"]
+    if user["role"] in ("advisor", "admin"):
+        return client_id
+    # Toute autre role : on force à soi-même, on ignore le client_id fourni
+    log.warning("IDOR attempt: user %s tried client_id=%s — blocked", user["user_id"], client_id)
+    return user["user_id"]
+
+# --- Anti-SSRF : bloquer les URLs vers des réseaux internes -----------------
+_SSRF_BLOCK = re.compile(
+    r"""(?i)(
+        169\.254\.|          # AWS metadata
+        10\.\d+\.\d+\.|      # RFC1918
+        192\.168\.\d+\.|
+        172\.(1[6-9]|2\d|3[01])\.|
+        127\.|               # loopback
+        localhost|
+        0\.0\.0\.0|
+        ::1|
+        fd[0-9a-f]{2}:|      # IPv6 ULA
+        file://|
+        gopher://|
+        dict://
+    )""", re.VERBOSE
+)
+
+def is_ssrf(text: str) -> bool:
+    """Return True if text contains a suspected SSRF payload."""
+    return bool(_SSRF_BLOCK.search(text))
 
 # ---------------------------------------------------------------------------
 # Idempotency
@@ -521,14 +610,15 @@ Rules:
 # ---------------------------------------------------------------------------
 @app.get("/login", response_class=HTMLResponse)
 async def login_get(request: Request, error: str = ""):
-    err_html = f'<div class="alert alert-error">{error}</div>' if error else ""
+    err_html = f'<div class="alert alert-error">{esc(error)}</div>' if error else ""
     body = f"""
 <div class="card">
   <h1>Log in</h1>
   {err_html}
   <form method="post" action="/login">
-    <label>Username</label><input name="username" type="text" required autofocus>
-    <label>Password</label><input name="password" type="password" required>
+    {csrf_input(request)}
+    <label>Username</label><input name="username" type="text" required autofocus autocomplete="username">
+    <label>Password</label><input name="password" type="password" required autocomplete="current-password">
     <button type="submit">Log in</button>
     &nbsp; <a href="/signup">Sign up</a>
   </form>
@@ -537,7 +627,15 @@ async def login_get(request: Request, error: str = ""):
 
 @app.post("/login")
 async def login_post(request: Request, response: Response,
-                     username: str = Form(...), password: str = Form(...)):
+                     username: str = Form(...), password: str = Form(...),
+                     csrft: str = Form("")):
+    # Rate-limiting
+    ip = request.client.host if request.client else "unknown"
+    if not check_rate_limit(ip):
+        return RedirectResponse("/login?error=Too+many+attempts,+please+wait", status_code=303)
+    # CSRF
+    if not verify_csrf(request, csrft):
+        return RedirectResponse("/login?error=Invalid+form+token,+please+retry", status_code=303)
     pw_hash = hash_pw(password)
     with get_db() as db:
         row = db.execute(
@@ -595,14 +693,15 @@ async def logout(request: Request):
 # ---------------------------------------------------------------------------
 @app.get("/signup", response_class=HTMLResponse)
 async def signup_get(request: Request, error: str = ""):
-    err_html = f'<div class="alert alert-error">{error}</div>' if error else ""
+    err_html = f'<div class="alert alert-error">{esc(error)}</div>' if error else ""
     body = f"""
 <div class="card">
   <h1>Sign up</h1>
   {err_html}
   <form method="post" action="/signup">
-    <label>Username</label><input name="username" type="text" required>
-    <label>Password</label><input name="password" type="password" required>
+    {csrf_input(request)}
+    <label>Username</label><input name="username" type="text" required autocomplete="username">
+    <label>Password</label><input name="password" type="password" required autocomplete="new-password">
     <label>Full name</label><input name="display_name" type="text" required>
     <label>Address</label><input name="address" type="text" required>
     <label>Phone</label><input name="phone" type="tel" required>
@@ -616,7 +715,16 @@ async def signup_get(request: Request, error: str = ""):
 async def signup_post(request: Request,
                       username: str = Form(...), password: str = Form(...),
                       display_name: str = Form(...), address: str = Form(...),
-                      phone: str = Form(...), reference_iban: str = Form(...)):
+                      phone: str = Form(...), reference_iban: str = Form(...),
+                      csrft: str = Form("")):
+    # CSRF
+    if not verify_csrf(request, csrft):
+        return RedirectResponse("/signup?error=Invalid+form+token,+please+retry", status_code=303)
+    # Anti-SSRF dans les champs libres
+    for field_val in (username, display_name, address, phone, reference_iban):
+        if is_ssrf(field_val):
+            log.warning("SSRF attempt in signup field: %s", field_val[:80])
+            return RedirectResponse("/signup?error=Invalid+input+detected", status_code=303)
     # Appel master bank
     ikey = f"signup-{username}-{int(time.time())}"
     cached = ikey_check(ikey)
@@ -669,8 +777,7 @@ async def account_get(request: Request, client_id: str = ""):
     user = get_session_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-
-    target_user_id = client_id if (client_id and user["role"] == "advisor") else user["user_id"]
+    target_user_id = resolve_target(user, client_id)
     # Récupérer infos utilisateur
     with get_db() as db:
         trow = db.execute("SELECT * FROM users WHERE user_id=?", (target_user_id,)).fetchone()
@@ -721,7 +828,7 @@ async def transactions_get(request: Request, client_id: str = ""):
     user = get_session_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-    target_id = client_id if (client_id and user["role"] == "advisor") else user["user_id"]
+    target_id = resolve_target(user, client_id)
     with get_db() as db:
         trow = db.execute("SELECT * FROM users WHERE user_id=?", (target_id,)).fetchone()
     if not trow:
@@ -750,13 +857,14 @@ async def transfer_get(request: Request, client_id: str = "", error: str = ""):
     user = get_session_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-    err_html = f'<div class="alert alert-error">{error}</div>' if error else ""
+    err_html = f'<div class="alert alert-error">{esc(error)}</div>' if error else ""
     body = f"""
 <div class="card">
   <h1>Transfer</h1>
   {err_html}
   <form method="post" action="/transfer">
-    <input type="hidden" name="client_id" value="{client_id}">
+    {csrf_input(request)}
+    <input type="hidden" name="client_id" value="{esc(client_id)}">
     <label>Destination IBAN</label><input name="to_iban" type="text" required placeholder="FR76...">
     <label>Amount (EUR)</label><input name="amount_eur" type="number" step="0.01" min="0.01" required>
     <button type="submit">Preview transfer</button>
@@ -767,10 +875,16 @@ async def transfer_get(request: Request, client_id: str = "", error: str = ""):
 @app.post("/transfer", response_class=HTMLResponse)
 async def transfer_post(request: Request,
                         to_iban: str = Form(...), amount_eur: str = Form(...),
-                        client_id: str = Form("")):
+                        client_id: str = Form(""), csrft: str = Form("")):
     user = get_session_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
+    if not verify_csrf(request, csrft):
+        return RedirectResponse("/transfer?error=Invalid+form+token", status_code=303)
+    # Anti-SSRF sur l'IBAN destination (ne doit pas être une URL/IP interne)
+    if is_ssrf(to_iban):
+        log.warning("SSRF attempt in transfer to_iban: %s user=%s", to_iban, user["user_id"])
+        return RedirectResponse("/transfer?error=Invalid+IBAN", status_code=303)
     try:
         amount_minor = round(float(amount_eur) * 100)
         if amount_minor <= 0:
@@ -778,7 +892,7 @@ async def transfer_post(request: Request,
     except (ValueError, TypeError):
         return RedirectResponse("/transfer?error=Invalid+amount", status_code=303)
 
-    target_id = client_id if (client_id and user["role"] == "advisor") else user["user_id"]
+    target_id = resolve_target(user, client_id)
     with get_db() as db:
         trow = db.execute("SELECT account_id FROM users WHERE user_id=?", (target_id,)).fetchone()
     if not trow or not trow["account_id"]:
@@ -867,7 +981,7 @@ async def scheduled_get(request: Request, client_id: str = ""):
     user = get_session_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-    target_id = client_id if (client_id and user["role"] == "advisor") else user["user_id"]
+    target_id = resolve_target(user, client_id)
     with get_db() as db:
         trow = db.execute("SELECT * FROM users WHERE user_id=?", (target_id,)).fetchone()
     if not trow:
@@ -904,7 +1018,8 @@ async def scheduled_new_get(request: Request, client_id: str = ""):
 <div class="card">
   <h1>New Scheduled Payment</h1>
   <form method="post" action="/scheduled/new">
-    <input type="hidden" name="client_id" value="{client_id}">
+    {csrf_input(request)}
+    <input type="hidden" name="client_id" value="{esc(client_id)}">
     <label>Destination IBAN</label><input name="to_iban" required type="text">
     <label>Amount (EUR)</label><input name="amount_eur" required type="number" step="0.01" min="0.01">
     <label>Frequency</label>
@@ -918,11 +1033,19 @@ async def scheduled_new_get(request: Request, client_id: str = ""):
 @app.post("/scheduled/new")
 async def scheduled_new_post(request: Request, to_iban: str = Form(...),
                               amount_eur: str = Form(...), frequency: str = Form(...),
-                              next_due: str = Form(...), client_id: str = Form("")):
+                              next_due: str = Form(...), client_id: str = Form(""),
+                              csrft: str = Form("")):
     user = get_session_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-    target_id = client_id if (client_id and user["role"] == "advisor") else user["user_id"]
+    if not verify_csrf(request, csrft):
+        return RedirectResponse("/scheduled/new?error=Invalid+form+token", status_code=303)
+    if is_ssrf(to_iban):
+        return RedirectResponse("/scheduled/new?error=Invalid+IBAN", status_code=303)
+    # Valider frequency : uniquement WEEKLY ou MONTHLY
+    if frequency not in ("WEEKLY", "MONTHLY"):
+        return RedirectResponse("/scheduled/new?error=Invalid+frequency", status_code=303)
+    target_id = resolve_target(user, client_id)
     with get_db() as db:
         trow = db.execute("SELECT master_token, account_id FROM users WHERE user_id=?", (target_id,)).fetchone()
     amount_minor = round(float(amount_eur) * 100)
@@ -962,11 +1085,13 @@ async def scheduled_edit_get(scheduled_id: str, request: Request, client_id: str
 async def scheduled_edit_post(scheduled_id: str, request: Request,
                                version: int = Form(...), amount_eur: str = Form(""),
                                frequency: str = Form(""), status: str = Form(""),
-                               client_id: str = Form("")):
+                               client_id: str = Form(""), csrft: str = Form("")):
     user = get_session_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-    target_id = client_id if (client_id and user["role"] == "advisor") else user["user_id"]
+    if not verify_csrf(request, csrft):
+        return RedirectResponse(f"/scheduled/{scheduled_id}?error=Invalid+form+token", status_code=303)
+    target_id = resolve_target(user, client_id)
     with get_db() as db:
         trow = db.execute("SELECT master_token FROM users WHERE user_id=?", (target_id,)).fetchone()
     patch: dict = {"version": version}
@@ -988,7 +1113,7 @@ async def profile_get(request: Request, client_id: str = ""):
     user = get_session_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-    target_id = client_id if (client_id and user["role"] == "advisor") else user["user_id"]
+    target_id = resolve_target(user, client_id)
     with get_db() as db:
         trow = db.execute("SELECT * FROM users WHERE user_id=?", (target_id,)).fetchone()
     trow = dict(trow)
@@ -1007,7 +1132,8 @@ async def profile_get(request: Request, client_id: str = ""):
   <br>
   <h2>Update profile</h2>
   <form method="post" action="/profile">
-    <input type="hidden" name="client_id" value="{client_id}">
+    {csrf_input(request)}
+    <input type="hidden" name="client_id" value="{esc(client_id)}">
     <input type="hidden" name="version" value="{version}">
     <label>Address</label><input name="address" type="text" value="{profile.get('address','')}">
     <label>Phone</label><input name="phone" type="text" value="{profile.get('phone','')}">
@@ -1018,11 +1144,14 @@ async def profile_get(request: Request, client_id: str = ""):
 
 @app.post("/profile")
 async def profile_post(request: Request, address: str = Form(""), phone: str = Form(""),
-                       version: int = Form(1), client_id: str = Form("")):
+                       version: int = Form(1), client_id: str = Form(""),
+                       csrft: str = Form("")):
     user = get_session_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-    target_id = client_id if (client_id and user["role"] == "advisor") else user["user_id"]
+    if not verify_csrf(request, csrft):
+        return RedirectResponse("/profile?error=Invalid+form+token", status_code=303)
+    target_id = resolve_target(user, client_id)
     with get_db() as db:
         trow = db.execute("SELECT master_token FROM users WHERE user_id=?", (target_id,)).fetchone()
     patch: dict = {"version": version}
@@ -1042,7 +1171,7 @@ async def documents_get(request: Request, client_id: str = ""):
     user = get_session_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-    target_id = client_id if (client_id and user["role"] == "advisor") else user["user_id"]
+    target_id = resolve_target(user, client_id)
     with get_db() as db:
         trow = db.execute("SELECT * FROM users WHERE user_id=?", (target_id,)).fetchone()
     trow = dict(trow)
@@ -1063,7 +1192,8 @@ async def documents_get(request: Request, client_id: str = ""):
   <br>
   <h2>Upload document</h2>
   <form method="post" action="/documents" enctype="multipart/form-data">
-    <input type="hidden" name="client_id" value="{client_id}">
+    {csrf_input(request)}
+    <input type="hidden" name="client_id" value="{esc(client_id)}">
     <label>Label</label><input name="label" type="text" required>
     <label>Type (e.g. invoice)</label><input name="doc_type" type="text" value="invoice">
     <label>Content (text file)</label><textarea name="content" rows="6" placeholder="Paste invoice text here..."></textarea>
@@ -1075,11 +1205,17 @@ async def documents_get(request: Request, client_id: str = ""):
 @app.post("/documents")
 async def documents_post(request: Request, label: str = Form(...),
                           doc_type: str = Form("invoice"), content: str = Form(...),
-                          client_id: str = Form("")):
+                          client_id: str = Form(""), csrft: str = Form("")):
     user = get_session_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-    target_id = client_id if (client_id and user["role"] == "advisor") else user["user_id"]
+    if not verify_csrf(request, csrft):
+        return RedirectResponse("/documents?error=Invalid+form+token", status_code=303)
+    # Anti-SSRF dans le contenu du document (empêche le LLM de suivre des URLs internes)
+    if is_ssrf(content):
+        log.warning("SSRF attempt in document content user=%s", user["user_id"])
+        return RedirectResponse("/documents?error=Invalid+content+detected", status_code=303)
+    target_id = resolve_target(user, client_id)
     with get_db() as db:
         trow = db.execute("SELECT master_token FROM users WHERE user_id=?", (target_id,)).fetchone()
     ikey = f"doc-{target_id}-{int(time.time())}"
@@ -1092,20 +1228,20 @@ async def document_read(document_id: str, request: Request, client_id: str = "")
     user = get_session_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-    target_id = client_id if (client_id and user["role"] == "advisor") else user["user_id"]
+    target_id = resolve_target(user, client_id)
     with get_db() as db:
         trow = db.execute("SELECT master_token FROM users WHERE user_id=?", (target_id,)).fetchone()
     s, doc = await master("GET", f"/v1/documents/{document_id}", trow["master_token"])
     if s != 200:
         return page("Document not found", '<div class="card"><p>Document not found.</p></div>', user)
     data = doc["data"]
-    content_text = data.get("content", "")
+    content_text = esc(data.get("content", ""))
     body = f"""
 <div class="card">
-  <h1>Document: {data.get('label','')}</h1>
-  <p>Type: {data.get('type','')}</p>
+  <h1>Document: {esc(data.get('label',''))}</h1>
+  <p>Type: {esc(data.get('type',''))}</p>
   <pre style="background:#f5f5f5;padding:16px;border-radius:4px;white-space:pre-wrap">{content_text}</pre>
-  <a href="/documents?client_id={client_id}" class="btn btn-secondary">Back</a>
+  <a href="/documents?client_id={esc(client_id)}" class="btn btn-secondary">Back</a>
 </div>"""
     return page("Document", body, user)
 
@@ -1262,6 +1398,26 @@ async def admin_limit(user_id: str, request: Request,
     await master("PATCH", f"/v1/admin/users/{user_id}/limit", user["master_token"],
                  {"limit_minor": round(float(limit_eur) * 100), "version": version}, ikey)
     return RedirectResponse("/admin", status_code=303)
+
+# ---------------------------------------------------------------------------
+# SECURITY HEADERS middleware
+# ---------------------------------------------------------------------------
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    # CSP permissif pour le chatbot JS inline, mais bloque les iframes et objets
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "frame-ancestors 'none'; "
+        "object-src 'none';"
+    )
+    return response
 
 # ---------------------------------------------------------------------------
 # HEALTH
