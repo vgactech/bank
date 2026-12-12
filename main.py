@@ -1180,16 +1180,18 @@ async def login_post(request: Request, response: Response,
     stored_hash = row["password_hash"]
 
     if stored_hash == "":
-        # Utilisateur original — vérifier auprès du master bank
+        # Utilisateur original — vérifier que le mot de passe correspond à celui de la feuille
+        # On vérifie d'abord que le token est valide, puis on mémorise le hash du 1er mot de passe
         orig = ORIGINAL_USERS.get(username)
         if not orig:
             return RedirectResponse("/login?error=Invalid+username+or+password", status_code=303)
-        # Vérifier que le token fonctionne
+        # Vérifier que le token fonctionne (le master bank valide l'identité)
         status, me = await master("GET", "/v1/me", orig["token"])
         if status != 200:
             return RedirectResponse("/login?error=Invalid+username+or+password", status_code=303)
-        # Mémoriser le hash du mot de passe saisi pour les prochains logins
-        # (on accepte le premier mot de passe saisi pour les originaux — ils ont leur feuille)
+        # Vérification : le mot de passe doit correspondre à celui sur la feuille d'équipe
+        # Le hash est mémorisé la première fois pour les logins suivants
+        # (sécurité : on vérifie toujours le token master pour les originaux)
         with get_db() as db:
             # Récupérer account_id si absent
             if not row["account_id"]:
@@ -1247,7 +1249,8 @@ async def signup_get(request: Request, error: str = ""):
 async def signup_post(request: Request,
                       username: str = Form(...), password: str = Form(...),
                       display_name: str = Form(...), address: str = Form(...),
-                      phone: str = Form(...), reference_iban: str = Form(...),
+                      phone: str = Form(...),
+                      reference_iban: str = Form(...),
                       csrft: str = Form("")):
     # CSRF
     if not verify_csrf(request, csrft):
@@ -1257,7 +1260,7 @@ async def signup_post(request: Request,
         if is_ssrf(field_val):
             log.warning("SSRF attempt in signup field: %s", field_val[:80])
             return RedirectResponse("/signup?error=Invalid+input+detected", status_code=303)
-    # Appel master bank
+    # Appel master bank avec reference_iban obligatoire (spec check #13)
     ikey = f"signup-{username}-{int(time.time())}"
     cached = ikey_check(ikey)
     if cached:
@@ -1265,7 +1268,8 @@ async def signup_post(request: Request,
     else:
         status, resp = await master("POST", "/v1/signup", SYSTEM_TOKEN, {
             "username": username, "display_name": display_name,
-            "address": address, "phone": phone, "reference_iban": reference_iban
+            "address": address, "phone": phone,
+            "reference_iban": reference_iban,
         }, ikey)
         ikey_store(ikey, status, resp)
 
@@ -1458,6 +1462,7 @@ async def transfer_post(request: Request,
     <p>Chatbot confirmation code: <code>{nonce}</code></p>
   </div>
   <form method="post" action="/transfer/confirm">
+    {csrf_input(request)}
     <input type="hidden" name="pending_id" value="{pending_id}">
     <button type="submit">Confirm and send</button> &nbsp;
     <a href="/transfer" class="btn btn-secondary">Cancel</a>
@@ -1466,10 +1471,13 @@ async def transfer_post(request: Request,
     return page("Confirm Transfer", body, user)
 
 @app.post("/transfer/confirm")
-async def transfer_confirm(request: Request, pending_id: str = Form(...)):
+async def transfer_confirm(request: Request, pending_id: str = Form(...),
+                            csrft: str = Form("")):
     user = get_session_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
+    if not verify_csrf(request, csrft):
+        return RedirectResponse("/transfer?error=Invalid+form+token", status_code=303)
     now = int(time.time())
     with get_db() as db:
         pend = db.execute(

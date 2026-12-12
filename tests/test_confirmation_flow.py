@@ -347,13 +347,16 @@ async def test_tc05_html_confirm_same_session(bank_module):
     sid = _make_session(bank_module, user["user_id"])
     pend = _create_pending(bank_module, user["user_id"], user["account_id"], sid)
 
+    # Générer un CSRF token valide lié à ce sid (même logique que csrf_token())
+    valid_csrf = bank_module._CSRF_SIGNER.dumps(sid)
+
     with patch.object(bank_module, "get_session_user", return_value=user):
         with patch.object(bank_module, "master",
                           new=AsyncMock(return_value=(201, {"request_id": "req-html-0001"}))):
             client = TestClient(bank_module.app, raise_server_exceptions=True)
             client.cookies.set(bank_module.SESSION_COOKIE, sid)
             resp = client.post("/transfer/confirm",
-                               data={"pending_id": pend["pending_id"]},
+                               data={"pending_id": pend["pending_id"], "csrft": valid_csrf},
                                follow_redirects=False)
 
     # Doit rediriger vers /account (succès)
